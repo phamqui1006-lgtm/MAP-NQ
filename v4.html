@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Đường Êm">
+<title>Đường Êm 3D</title>
+<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+html,body,#map{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif}
+.p{position:absolute;z-index:2;background:#15171cee;color:#fff;border-radius:18px;padding:12px 16px}
+#turn{top:12px;left:12px;max-width:calc(100% - 270px);min-width:0}#turn b{font-size:30px}#arrow{color:#8fbaff;margin-right:10px}
+.box{position:absolute;z-index:3;top:12px;width:96px;height:96px;border-radius:16px;background:#fff;color:#15171c;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;box-shadow:0 4px 14px #0004;font-size:11px}
+.box b{font-size:34px;line-height:1.1}#sign{right:116px}#gps{right:12px;border:4px solid #2e9e50}
+#sign b.lim{width:52px;height:52px;border:6px solid #d52f52;border-radius:50%;display:grid;place-items:center;font-size:21px}
+#search{left:12px;right:12px;bottom:12px;display:flex;gap:8px;flex-wrap:wrap;max-width:520px}
+input{flex:1;min-width:150px;border:0;border-radius:10px;padding:10px;font:inherit}
+button{border:0;border-radius:10px;padding:10px 12px;font-weight:700;cursor:pointer;background:#2e9e50;color:#fff}
+button.g{background:#343842}
+#eta{width:100%}#eta b{color:#6fe08f;font-size:20px}
+.car{width:30px;height:50px;border-radius:10px;background:linear-gradient(#222 0 25%,#f4f4f4 25% 75%,#222 75%);border:2px solid #222;box-shadow:0 8px 10px #0007}
+.maplibregl-ctrl-top-right{top:120px}
+input,select{font-size:16px}
+#turn{top:calc(12px + env(safe-area-inset-top))}.box{top:calc(12px + env(safe-area-inset-top))}
+#search{bottom:calc(12px + env(safe-area-inset-bottom))}
+@media(max-width:600px){#turn{right:12px;max-width:none}.box{top:calc(112px + env(safe-area-inset-top));width:84px;height:84px}#sign{right:104px}.maplibregl-ctrl-top-right{top:calc(205px + env(safe-area-inset-top))}}
+</style></head><body>
+<div id="map"></div>
+<div class="p" id="turn"><b><span id="arrow">↑</span><span id="dist">--</span></b><div id="road">Nhập điểm đến để bắt đầu</div></div>
+<div class="box" id="sign"><b>--</b><span>Đang dò biển báo</span></div>
+<div class="box" id="gps"><b id="speed">--</b><span>km/h GPS</span></div>
+<div class="p" id="search">
+ <div id="eta">Đang tải bản đồ…</div>
+ <input id="q" placeholder="Bạn muốn đến đâu?">
+ <select id="mode"><option value="auto">Ô tô</option><option value="motor_scooter">Xe máy</option></select>
+ <button id="go">Tìm đường</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const map=new maplibregl.Map({container:'map',style:'https://tiles.openfreemap.org/styles/liberty',center:[106.7009,10.7769],zoom:16,pitch:62,maxPitch:75,locale:{'NavigationControl.ZoomIn':'Phóng to','NavigationControl.ZoomOut':'Thu nhỏ','NavigationControl.ResetBearing':'Hướng bắc'}});
+map.on('style.load',()=>map.getStyle().layers.forEach(l=>{const f=l.layout&&l.layout['text-field'];
+ if(f&&JSON.stringify(f).includes('name'))map.setLayoutProperty(l.id,'text-field',['coalesce',['get','name:vi'],['get','name'],['get','name:latin']])}));
+map.addControl(new maplibregl.NavigationControl());
+const car=document.createElement('div');car.className='car';
+const me=new maplibregl.Marker({element:car,rotationAlignment:'map',pitchAlignment:'map'}).setLngLat([106.7009,10.7769]).addTo(map);
+let pos=[106.7009,10.7769],route=[],cum=[],steps=[],heading=0,limit=0,said='',gpsOK=false,lastAt=null,lastTime=0,busy=false,signs=[];
+const meters=(a,b)=>new maplibregl.LngLat(...a).distanceTo(new maplibregl.LngLat(...b));
+const bearing=(a,b)=>Math.atan2((b[0]-a[0])*Math.cos(a[1]*Math.PI/180),b[1]-a[1])*180/Math.PI;
+const fmt=m=>m<1000?Math.round(m/10)*10+' m':(m/1000).toFixed(1).replace('.',',')+' km';
+// giọng tiếng Việt
+let viVoice=null;
+function pickVoice(){viVoice=(window.speechSynthesis?.getVoices()||[]).find(v=>/^vi/i.test(v.lang))||null}
+pickVoice();window.speechSynthesis?.addEventListener('voiceschanged',pickVoice);
+function speak(t){if(t===said||!window.speechSynthesis)return;said=t;const u=new SpeechSynthesisUtterance(t);u.lang='vi-VN';if(viVoice)u.voice=viVoice;speechSynthesis.cancel();speechSynthesis.speak(u)}
+// biển báo lấy từ dữ liệu OpenStreetMap quanh xe
+const NAMES={traffic_signals:['🚦','Đèn giao thông'],stop:['🛑','Biển dừng lại'],speed_camera:['📷','Camera tốc độ'],crossing:['🚸','Lối qua đường']};
+async function loadSigns(p){
+ if(busy||Date.now()-lastTime<20000||(lastAt&&meters(p,lastAt)<60))return;
+ busy=true;lastTime=Date.now();
+ const at=p[1]+','+p[0],q=`[out:json][timeout:10];way(around:25,${at})[highway][maxspeed];out tags;node(around:300,${at})[highway~"^(traffic_signals|stop|speed_camera|crossing)$"];out;`;
+ try{const d=await(await fetch('https://overpass-api.de/api/interpreter?data='+encodeURIComponent(q))).json();
+  const way=d.elements.find(e=>e.type==='way');limit=way?parseInt(way.tags.maxspeed)||0:0;
+  signs=d.elements.filter(e=>e.type==='node').map(e=>({c:[e.lon,e.lat],type:e.tags.highway}));lastAt=p;showSign(p)
+ }catch(e){$('sign').innerHTML='<b>!</b><span>Không tải được biển báo</span>'}
+ busy=false;
+}
+function showSign(p){
+ if(Date.now()<(window.camSignUntil||0))return;
+ const near=signs.map(n=>({...n,d:meters(p,n.c)})).filter(n=>n.d<300&&Math.cos((bearing(p,n.c)-heading)*Math.PI/180)>.6)
+  .sort((a,b)=>(a.type==='crossing')-(b.type==='crossing')||a.d-b.d)[0];
+ if(near){const[icon,name]=NAMES[near.type];$('sign').innerHTML=`<b>${icon}</b><span>${name}<br>${fmt(near.d)}</span>`;
+  if(near.type==='speed_camera'&&near.d<250)speak('Chú ý, phía trước có camera tốc độ')}
+ else $('sign').innerHTML=limit?`<b class="lim">${limit}</b><span>Tốc độ tối đa</span>`:'<b>--</b><span>Chưa có biển báo</span>';
+}
+// vị trí gần nhất trên tuyến, trả về quãng đã đi
+function project(p){let best=1e9,at=0;const k=Math.cos(p[1]*Math.PI/180);
+ for(let i=0;i<route.length-1;i++){const a=route[i],b=route[i+1],x=(b[0]-a[0])*k,y=b[1]-a[1];
+  const t=Math.max(0,Math.min(1,((p[0]-a[0])*k*x+(p[1]-a[1])*y)/(x*x+y*y||1)));
+  const d=meters(p,[a[0]+(b[0]-a[0])*t,a[1]+y*t]);if(d<best){best=d;at=cum[i]+t*(cum[i+1]-cum[i])}}
+ return{at,off:best}}
+
+function update(p,kmh){
+ pos=p;me.setLngLat(p).setRotation(heading);
+ map.easeTo({center:p,bearing:heading,pitch:62,zoom:17.3,offset:[0,innerHeight*.2],duration:900,easing:x=>x});
+ $('speed').textContent=Math.round(kmh);
+ $('gps').style.borderColor=limit&&kmh>limit?'#d52f52':'#2e9e50';
+ showSign(p);loadSigns(p);
+ if(!route.length)return;
+ const {at,off}=project(p),total=cum[cum.length-1],left=total-at;
+ if(off>80){$('road').textContent='Bạn đã đi lệch tuyến. Bấm Tìm đường lại.';return}
+ const s=steps.find(s=>s.at>at+15)||steps[steps.length-1],d=Math.max(0,s.at-at);
+ $('arrow').textContent=s.arrow;$('dist').textContent=fmt(d);$('road').textContent=s.text;
+ const stage=d<60?2:d<300?1:0;if(stage>(s.said||0)){s.said=stage;speak(stage===2?s.text:'Sau '+fmt(d).replace(' m',' mét')+', '+s.text)}
+ const sec=left/total*route.time,eta=new Date(Date.now()+sec*1000).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'});
+ $('eta').innerHTML=`<b>${Math.ceil(sec/60)} phút</b><br>Đến lúc ${eta}, còn ${fmt(left)}`;
+ if(left<20){route=[];speak('Bạn đã đến nơi')}
+}
+
+function decode(str){let i=0,v=[0,0],out=[];while(i<str.length){for(let k=0;k<2;k++){let sh=0,r=0,b;do{b=str.charCodeAt(i++)-63;r|=(b&31)<<sh;sh+=5}while(b>=32);v[k]+=r&1?~(r>>1):r>>1}out.push([v[1]/1e6,v[0]/1e6])}return out}
+
+async function find(){
+ const q=$('q').value.trim();if(!q)return;speak('Đang tìm đường');
+ const box=$('q');box.blur();const fresh=box.cloneNode();fresh.value=q;fresh.onkeydown=box.onkeydown;box.replaceWith(fresh);$('eta').textContent='Đang tìm đường…';
+ try{
+  const g=await(await fetch('https://photon.komoot.io/api/?limit=1&bbox=102.1,8.2,109.5,23.4&q='+encodeURIComponent(q))).json();
+  if(!g.features.length)throw Error('Không thấy địa điểm này, hãy nhập rõ hơn.');
+  const to=g.features[0].geometry.coordinates;
+  const req={locations:[{lat:pos[1],lon:pos[0]},{lat:to[1],lon:to[0]}],costing:$('mode').value,language:'en-US'};
+  const d=await(await fetch('https://valhalla1.openstreetmap.de/route?json='+encodeURIComponent(JSON.stringify(req)))).json();
+  if(!d.trip)throw Error('Không tìm được tuyến đường.');
+  const leg=d.trip.legs[0];route=decode(leg.shape);route.time=d.trip.summary.time;
+  cum=[0];for(let i=1;i<route.length;i++)cum.push(cum[i-1]+meters(route[i-1],route[i]));
+  steps=leg.maneuvers.slice(1).map(m=>{const t=m.type;
+   const [arrow,word]=t>=4&&t<=6?['⚑','Đến nơi']:[9,10,11,18,20,23].includes(t)?['↱','Rẽ phải']:[14,15,16,19,21,24].includes(t)?['↰','Rẽ trái']:t==12||t==13?['↶','Quay đầu']:t==26?['⟳','Vào vòng xuyến']:['↑','Đi thẳng'];
+   return{at:cum[m.begin_shape_index],arrow,text:word+(m.street_names?' vào '+m.street_names[0]:'')}});
+  const data={type:'Feature',geometry:{type:'LineString',coordinates:route}};
+  if(map.getSource('r'))map.getSource('r').setData(data);else{map.addSource('r',{type:'geojson',data});
+   map.addLayer({id:'r',type:'line',source:'r',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#1769ff','line-width':14}})}
+  heading=bearing(route[0],route[1]);update(route[0],0);
+ }catch(e){$('eta').textContent=e.message}
+}
+const awake=()=>navigator.wakeLock?.request('screen').catch(()=>{});
+$('go').onclick=()=>{awake();find()};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)awake()});$('q').onkeydown=e=>{if(e.key==='Enter')find()};
+map.on('load',()=>$('eta').textContent='Bản đồ đã sẵn sàng.');
+navigator.geolocation?.watchPosition(g=>{const p=[g.coords.longitude,g.coords.latitude];
+ if(!gpsOK){gpsOK=true;map.jumpTo({center:p})}
+ if(g.coords.speed>1&&g.coords.heading!=null)heading=g.coords.heading;
+ update(p,(g.coords.speed||0)*3.6)},()=>{$('eta').textContent='Chưa lấy được vị trí. Hãy cho phép quyền vị trí.'},{enableHighAccuracy:true});
+</script><div class="p" id="music">
+ <div id="now"><img id="art" alt="" hidden><div><div id="song">Spotify</div><div id="artist"></div></div></div>
+ <button id="spPrev" aria-label="Bài trước">⏮</button>
+ <button id="spPlay" aria-label="Phát hoặc dừng">⏯</button>
+ <button id="spNext" aria-label="Bài sau">⏭</button>
+</div>
+<style>
+#music{left:12px;top:calc(130px + env(safe-area-inset-top));width:150px;padding:9px 12px}
+#now{display:flex;gap:8px;align-items:center;margin-bottom:8px}#now>div{min-width:0}
+#art{width:40px;height:40px;border-radius:6px}
+#song{font-size:12px;font-weight:700;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#artist{font-size:11px;color:#b9bec8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#music button{width:44px;height:40px;padding:0;background:#1db954;font-size:18px}
+@media(max-width:600px){#music{top:calc(112px + env(safe-area-inset-top))}}
+</style>
+<script>
+(()=>{
+const $=id=>document.getElementById(id),back=location.origin+location.pathname;
+const get=k=>localStorage.getItem(k),set=(k,v)=>localStorage.setItem(k,v);
+let playing=false;
+async function token(params){
+ const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',body:new URLSearchParams({client_id:get('sp_id'),...params})});
+ const d=await r.json();
+ if(!d.access_token){localStorage.removeItem('sp_access');throw Error('Hãy đăng nhập lại')}
+ set('sp_access',d.access_token);set('sp_until',Date.now()+(d.expires_in-60)*1000);
+ if(d.refresh_token)set('sp_refresh',d.refresh_token);
+}
+async function login(){
+ const id=get('sp_id')||prompt('Dán Client ID của Spotify:')?.trim();if(!id)return;set('sp_id',id);
+ const rnd=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(48)))).replace(/\W/g,'');set('sp_ver',rnd);
+ const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(rnd));
+ const code=btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+ location.href='https://accounts.spotify.com/authorize?'+new URLSearchParams({client_id:id,response_type:'code',redirect_uri:back,code_challenge_method:'S256',code_challenge:code,scope:'user-read-playback-state user-modify-playback-state'});
+}
+async function api(path,method='GET'){
+ if(Date.now()>Number(get('sp_until')))await token({grant_type:'refresh_token',refresh_token:get('sp_refresh')});
+ return fetch('https://api.spotify.com/v1/me/player'+path,{method,headers:{Authorization:'Bearer '+get('sp_access')}});
+}
+async function refresh(){
+ if(!get('sp_refresh')||document.hidden)return;
+ try{const r=await api('');
+  if(r.status===204){$('song').textContent='Mở Spotify và phát 1 bài';$('artist').textContent='';$('art').hidden=true;playing=false;return}
+  const d=await r.json();playing=d.is_playing;const t=d.item;
+  $('song').textContent=t?t.name:'Spotify';
+  $('artist').textContent=(t?.artists||[]).map(a=>a.name).join(', ')||t?.show?.name||'';
+  const img=(t?.album?.images||t?.images||[]).at(-1)?.url;$('art').hidden=!img;if(img)$('art').src=img;
+ }catch(e){$('song').textContent=e.message}
+}
+async function control(path,method){
+ if(!get('sp_refresh'))return login();
+ try{const r=await api(path,method);
+  if(r.status===404)$('song').textContent='Mở Spotify và phát 1 bài';
+  else if(r.status===403)$('song').textContent='Cần Spotify Premium';
+  else{if(path==='/play')playing=true;if(path==='/pause')playing=false;setTimeout(refresh,800)}
+ }catch(e){$('song').textContent=e.message;localStorage.removeItem('sp_refresh')}
+}
+$('spPrev').onclick=()=>control('/previous','POST');
+$('spNext').onclick=()=>control('/next','POST');
+$('spPlay').onclick=()=>control(playing?'/pause':'/play','PUT');
+const code=new URLSearchParams(location.search).get('code');
+if(code){history.replaceState(null,'',back);token({grant_type:'authorization_code',code,redirect_uri:back,code_verifier:get('sp_ver')}).then(refresh).catch(e=>$('song').textContent=e.message)}else refresh();
+setInterval(refresh,5000);
+})();
+</script>
+<div class="p" id="dash">
+ <video id="vid" playsinline muted hidden></video>
+ <div id="seen"></div>
+ <button id="camBtn">📹 Cam</button> <button id="recBtn" class="g" hidden>● Ghi</button>
+ <a id="save" hidden>Lưu video</a>
+</div>
+<style>
+#dash{left:12px;top:calc(260px + env(safe-area-inset-top));width:150px;padding:9px 12px;font-size:11px}
+#vid{width:100%;border-radius:8px;display:block;margin-bottom:6px}#vid[hidden]{display:none}
+#dash button{padding:8px}#save{color:#6fe08f;display:block;margin-top:6px}#save[hidden]{display:none}
+</style>
+<script>
+// Mô hình: liamxdev/vtsr (YOLOv8n, AGPL-3.0), dữ liệu Vietnam Traffic Sign Dataset (CC BY 4.0)
+(()=>{
+const $=id=>document.getElementById(id),HF='https://huggingface.co/liamxdev/vtsr/resolve/main/',ORT='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
+let stream=null,session=null,names=[],vi={},size=640,rec=null,last=-1;
+const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
+const msg=t=>$('seen').textContent=t;
+async function loadModel(){
+ if(session)return;msg('Đang tải mô hình AI…');
+ if(!window.ort)await new Promise((ok,no)=>{const s=document.createElement('script');s.src=ORT+'ort.min.js';s.onload=ok;s.onerror=no;document.head.append(s)});
+ ort.env.wasm.wasmPaths=ORT;ort.env.wasm.numThreads=1;
+ vi=await(await fetch(HF+'label-mapping.json')).json();
+ const r=await fetch(HF+'vtsr_int8.onnx');if(!r.ok)throw Error('Không tải được mô hình');
+ const buf=await r.arrayBuffer(),text=new TextDecoder('latin1').decode(buf);
+ // thứ tự nhãn và cỡ ảnh được ghi sẵn trong file mô hình
+ const found=text.match(/\{0: '[^}]*\}/);
+ names=found?[...found[0].matchAll(/\d+: '([^']*)'/g)].map(m=>m[1]):Object.keys(vi);
+ size=Number(text.match(/imgsz[^\[]{0,8}\[(\d+)/)?.[1])||640;canvas.width=canvas.height=size;
+ session=await ort.InferenceSession.create(buf);
+}
+async function detect(){
+ const v=$('vid');if(!stream)return;
+ if(v.videoWidth&&!document.hidden)try{
+  const k=size/Math.max(v.videoWidth,v.videoHeight),w=v.videoWidth*k,h=v.videoHeight*k;
+  ctx.fillStyle='rgb(114,114,114)';ctx.fillRect(0,0,size,size);ctx.drawImage(v,(size-w)/2,(size-h)/2,w,h);
+  const px=ctx.getImageData(0,0,size,size).data,n=size*size,data=new Float32Array(3*n);
+  for(let i=0;i<n;i++)for(let c=0;c<3;c++)data[c*n+i]=px[i*4+c]/255;
+  const out=(await session.run({[session.inputNames[0]]:new ort.Tensor('float32',data,[1,3,size,size])}))[session.outputNames[0]];
+  const[,rows,cols]=out.dims;let best=.55,id=-1;
+  for(let r=4;r<rows;r++)for(let i=0;i<cols;i++){const s=out.data[r*cols+i];if(s>best){best=s;id=r-4}}
+  // cần thấy 2 khung liên tiếp để giảm báo nhầm
+  if(id>=0&&id===last){const code=names[id],name=vi[code]||code;
+   msg(name);window.camSignUntil=Date.now()+5000;
+   $('sign').innerHTML='<b>⚠️</b><span></span>';$('sign').querySelector('span').textContent=name;
+   speak('Chú ý, '+name)}
+  else if(Date.now()>(window.camSignUntil||0))msg('Đang quan sát…');
+  last=id;
+ }catch(e){msg('Lỗi AI: '+e.message)}
+ setTimeout(detect,600);
+}
+function stopRec(){if(rec&&rec.state!=='inactive')rec.stop()}
+$('camBtn').onclick=async()=>{
+ if(stream){stopRec();stream.getTracks().forEach(t=>t.stop());stream=null;$('vid').hidden=true;$('recBtn').hidden=true;msg('');return}
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280}},audio:false});
+  $('vid').srcObject=stream;$('vid').hidden=false;await $('vid').play();$('recBtn').hidden=!window.MediaRecorder;
+ }catch(e){msg('Hãy cho phép dùng camera');return}
+ try{await loadModel();detect()}catch(e){msg('Không chạy được AI: '+(e.message||'lỗi mạng'))}
+};
+$('recBtn').onclick=()=>{
+ if(rec&&rec.state==='recording')return stopRec();
+ const parts=[];rec=new MediaRecorder(stream);
+ rec.ondataavailable=e=>parts.push(e.data);
+ rec.onstop=()=>{const type=rec.mimeType,a=$('save');a.href=URL.createObjectURL(new Blob(parts,{type}));
+  a.download='cam-'+Date.now()+(type.includes('mp4')?'.mp4':'.webm');a.hidden=false;$('recBtn').textContent='● Ghi'};
+ rec.start(1000);$('save').hidden=true;$('recBtn').textContent='■ Dừng';
+};
+})();
+</script>
+</body></html>
